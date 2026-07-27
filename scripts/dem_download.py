@@ -32,6 +32,41 @@ USGS_PRODUCTS_API = "https://tnmaccess.nationalmap.gov/api/v1/products"
 EARTHDATA_CMR_GRANULES = "https://cmr.earthdata.nasa.gov/search/granules.json"
 RUIDUOBAO_API = "https://map.ruiduobao.com"
 USER_AGENT = "download-dem-skill/2.0"
+__version__ = "2.0"
+
+
+def write_qa_summary(qa_path, *, skill, command, args, payload, extra=None):
+    """Write a JSON run-summary sidecar to qa_path (Phase 5 optimization).
+
+    The sidecar includes a top-level summary of the download run (output
+    path, bbox, source, dataset, AOI area) plus any extra fields the
+    caller wants to expose for QA / regression testing.
+    """
+    summary = dict(payload) if isinstance(payload, dict) else {"result": payload}
+    summary.setdefault("skill", skill)
+    summary["command"] = command
+    summary["version"] = __version__
+    summary["user_agent"] = USER_AGENT
+    summary["timestamp"] = utc_now()
+    # Echo input args (so QA can match a run to its inputs without re-parsing).
+    for flag in ("source", "dataset", "resolution", "mode", "aoi", "admin",
+                 "admin_code", "bbox", "mosaic_max_area_km2",
+                 "max_pixels", "allow_large", "output", "workers", "retries",
+                 "timeout", "mem_limit_mb", "max_assets", "max_asset_gb",
+                 "allow_many_assets", "resume", "verify_existing",
+                 "stage_assets", "keep_cache", "overwrite"):
+        if hasattr(args, flag):
+            val = getattr(args, flag)
+            if isinstance(val, (str, int, float, bool, type(None))):
+                summary.setdefault(flag, val)
+    if extra:
+        for k, v in extra.items():
+            summary.setdefault(k, v)
+    qa_p = Path(qa_path)
+    qa_p.parent.mkdir(parents=True, exist_ok=True)
+    with open(qa_p, "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2)
+    return qa_p
 
 DEFAULT_MAX_PIXELS = 100_000_000
 DEFAULT_MOSAIC_MAX_AREA_KM2 = 10_000.0
@@ -760,6 +795,32 @@ def _dependency_error(provider: str, exc: ImportError) -> DemError:
     return DemError("raster processing requires rasterio")
 
 
+def _urs_basic_to_bearer(username: str, password: str) -> str | None:
+    """Exchange Earthdata username/password for a short-lived bearer token.
+
+    Phase 7 (2026-07-27): Used when caller provides EARTHDATA_USERNAME/PASSWORD
+    but no pre-generated EARTHDATA_TOKEN. Returns None on failure so caller
+    can fall back to a clear error message.
+    """
+    import base64
+    body = (
+        f"grant_type=password&username={urllib.parse.quote(username)}"
+        f"&password={urllib.parse.quote(password)}&client_id=download-dem"
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://urs.earthdata.nasa.gov/oauth/token",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            payload = json.load(response)
+        return payload.get("access_token")
+    except Exception:
+        return None
+
+
 def _get_json(
     url: str,
     headers: dict[str, str] | None = None,
@@ -919,9 +980,30 @@ def _select_cmr_dem_link(entry: dict[str, Any]) -> str | None:
 
 
 def discover_earthdata_assets(bbox: Sequence[float], dataset: str, args: argparse.Namespace) -> list[Asset]:
-    token = os.environ.get(ALLOWED_CREDENTIAL_ENV_VARS["earthdata"])
+    # Phase 7 (2026-07-27): resolve via vendored geoskill_core.credentials.
+    # Falls back to env-only when the helper is unavailable.
+    token = None
+    try:
+        from _geoskill_core.credentials import get_earthdata_token
+        token = get_earthdata_token()
+    except ImportError:
+        token = os.environ.get(ALLOWED_CREDENTIAL_ENV_VARS["earthdata"])
     if not token:
-        raise DemError(f"set {ALLOWED_CREDENTIAL_ENV_VARS['earthdata']} before downloading ASTER GDEM V3")
+        # Also accept EARTHDATA_USERNAME/PASSWORD by minting a short-lived
+        # bearer token via the URS OAuth flow. Keep the env var as fallback
+        # for users who already have a pre-generated token.
+        try:
+            from _geoskill_core.credentials import get_earthdata_creds
+            u, p = get_earthdata_creds()
+            if u and p:
+                token = _urs_basic_to_bearer(u, p)
+        except ImportError:
+            pass
+    if not token:
+        raise DemError(
+            f"set {ALLOWED_CREDENTIAL_ENV_VARS['earthdata']} (or EARTHDATA_USERNAME/PASSWORD) "
+            f"before downloading ASTER GDEM V3"
+        )
     config = EARTHDATA_DATASETS[dataset]
     page_num = 1
     assets = []
@@ -1785,17 +1867,31 @@ def cmd_download(args: argparse.Namespace) -> int:
     if metadata_path is None:
         raise DemError("internal error: no metadata path")
     write_json(metadata_path, metadata)
-    print(
-        json.dumps(
-            {
+    full_output = {
+        "output": str(effective_output.resolve()),
+        "sidecar": str(metadata_path.resolve()),
+        **metadata,
+    }
+    # Phase 5: --qa sidecar summary (user-requested path)
+    if getattr(args, "qa", None):
+        write_qa_summary(
+            args.qa, skill="download-dem", command="download",
+            args=args,
+            payload={
                 "output": str(effective_output.resolve()),
                 "sidecar": str(metadata_path.resolve()),
-                **metadata,
+                "source": source,
+                "dataset": dataset,
+                "mode": mode,
+                "mode_reason": mode_reason,
+                "bbox_wgs84": list(bbox),
+                "aoi_area_km2": round(area, 3),
+                "validation_status": validation.get("status"),
+                "attempts": attempts,
             },
-            ensure_ascii=False,
-            indent=2,
         )
-    )
+        full_output["qa"] = str(args.qa)
+    print(json.dumps(full_output, ensure_ascii=False, indent=2))
     return 0 if validation["status"] != "fail" else 2
 
 
@@ -1869,6 +1965,8 @@ def build_parser() -> argparse.ArgumentParser:
     download_parser.add_argument("--stage-assets", action="store_true", help="Download assets before mosaicking")
     download_parser.add_argument("--keep-cache", action="store_true")
     download_parser.add_argument("--overwrite", action="store_true")
+    download_parser.add_argument("--qa", metavar="PATH", default=None,
+                                 help="Write a JSON run-summary sidecar to PATH (Phase 5).")
     download_parser.set_defaults(func=cmd_download)
 
     validate_parser = subparsers.add_parser("validate", help="Validate a DEM GeoTIFF or raw tile directory")
