@@ -1,17 +1,6 @@
 ---
-description: Select, discover, download, resume, tile, mosaic, crop, and validate
-  DEM data from Microsoft Planetary Computer, AWS Open Data, OpenTopography, USGS
-  3DEP, and NASA Earthdata. Resolve Chinese administrative divisions (省/市/区/县/镇/村)
-  by name to a WGS84 bbox via map.ruiduobao.com and download the matching DEM with
-  an optional 1 km buffer. Works out of the box with zero credentials — OpenTopography
-  and Earthdata auto-fall back to public Copernicus DEM when keys are missing. Use
-  for city-to-country AOIs, multi-source DEM selection, exact vector masks, resumable
-  large-area downloads, GeoTIFF generation, and provenance reporting. 从微软 Planetary
-  Computer、AWS Open Data、OpenTopography、USGS 3DEP 和 NASA Earthdata 选择、检索、下载、续传、分块、拼接、裁剪并验证
-  DEM；按中国行政区划名称（省/市/区/县/镇/村）解析为 WGS84 边界框并下载相应 DEM（默认外扩 1 km）。开箱即用、无需凭证（OpenTopography
-  和 Earthdata 在缺 key 时自动降级到公开 Copernicus DEM）。适用于城市到国家尺度、多源数据选择、矢量精确掩膜、大范围断点续传、GeoTIFF
-  生成和溯源报告。
 name: download-dem
+description: 'Select, discover, download, resume, tile, mosaic, crop, and validate'
 ---
 
 # Download DEM / 下载 DEM
